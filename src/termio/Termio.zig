@@ -69,6 +69,12 @@ terminal_stream: StreamHandler.Stream,
 /// flooding with cursor resets.
 last_cursor_reset: ?std.Io.Timestamp = null,
 
+/// Last time we emitted an output-activity heartbeat. This throttles
+/// the `output_activity` surface message (see processOutputLocked) so
+/// that a program producing a continuous stream of output only pokes
+/// the app thread a few times a second instead of once per pty chunk.
+last_output_activity: ?std.Io.Timestamp = null,
+
 /// State we have for thread enter. This may be null if we don't need
 /// to keep track of any state or if its already been freed.
 thread_enter_state: ?*ThreadEnterState = null,
@@ -83,12 +89,19 @@ const ThreadEnterState = struct {
     /// if it fails, because Exec only starts once.
     input: configpkg.io.RepeatableReadableIO,
 
+    /// Initial output to write to the terminal display (not the pty) before
+    /// the subprocess starts, so it lands in the scrollback deterministically
+    /// ahead of any child output. Empty means no initial output.
+    output: []const u8 = "",
+
     pub fn create(
         alloc: Allocator,
         config: *const configpkg.Config,
     ) !?*ThreadEnterState {
-        // If we have no input then we have no thread enter state
-        if (config.input.list.items.len == 0) return null;
+        // If we have neither initial input nor initial output then we have
+        // no thread enter state.
+        if (config.input.list.items.len == 0 and
+            config.@"initial-output".len == 0) return null;
 
         // Create our arena allocator
         var arena = ArenaAllocator.init(alloc);
@@ -101,10 +114,14 @@ const ThreadEnterState = struct {
         // Copy the input from the config
         const input = try config.input.cloneParsed(arena_alloc);
 
+        // Copy the initial output from the config
+        const output = try arena_alloc.dupe(u8, config.@"initial-output");
+
         // Return the initialized state
         ptr.* = .{
             .arena = arena,
             .input = input,
+            .output = output,
         };
         return ptr;
     }
@@ -346,6 +363,33 @@ pub fn threadEnter(
         try v.prepareInput()
     else
         null;
+
+    // Hand initial output to the stream handler, which writes it when the child
+    // starts drawing its first prompt (see `StreamHandler.writeInitialOutput`).
+    //
+    // Writing it here instead — before the backend and its read thread start —
+    // is the obvious approach and it doesn't survive contact with a multiplexer:
+    // zmx and tmux open by claiming the screen with `ESC [ 2 J`, which erases
+    // the active area and takes the restore with it, losing its last `rows`
+    // lines or all of it when it's shorter than the grid. Getting it out of
+    // reach first (scrolling it into the scrollback, or marking it as a prompt
+    // so the erase's own #905 path scrolls it) does save every line, but then
+    // the erase leaves an empty active area and the shell draws its prompt on
+    // the top line of a blank screen, with the restore stranded above the
+    // viewport. Waiting for the prompt sidesteps the whole fight: by then the
+    // erase has happened, and the restore lands directly above a prompt that
+    // stays where the user expects it.
+    //
+    // The copy outlives the thread enter state's arena, so the handler owns it.
+    const initial_output: []const u8 = if (self.thread_enter_state) |v| v.output else "";
+    if (initial_output.len > 0) {
+        self.terminal_stream.handler.pending_initial_output =
+            self.alloc.dupe(u8, initial_output) catch |err| blk: {
+                log.warn("failed to hold initial output err={}", .{err});
+                break :blk null;
+            };
+    }
+
 
     data.* = .{
         .alloc = self.alloc,
@@ -695,12 +739,74 @@ fn processOutputLocked(self: *Termio, buf: []const u8) void {
         self.terminal_stream.nextSlice(buf);
     }
 
+    // Emit a throttled "output activity" heartbeat to the app thread.
+    //
+    // This is a signal that the child/pty produced output. We route it
+    // through the SURFACE mailbox (app-tick -> performAction) rather than
+    // the renderer thread on purpose: the renderer parks itself while the
+    // surface is occluded (ghostty_surface_set_occlusion), which stops
+    // renderer-track signals like the .scrollbar action. Embedders that
+    // want an occlusion-independent activity signal (e.g. a tab spinner
+    // for in-place TUI redraws or fully backgrounded tabs) need something
+    // that keeps firing regardless of visibility, so it lives here on the
+    // IO path where every pty read chunk passes through.
+    //
+    // We throttle to at most once per 500ms because a program under heavy
+    // output would otherwise flood the app thread with one message per
+    // chunk. The timestamp comparison runs per chunk (cheap); the scrollbar
+    // read (which walks the page list) only happens when we actually emit.
+    // The first chunk after a quiet period emits immediately. This runs after
+    // parsing so the payload includes geometry changes from this chunk. The
+    // caller still holds the renderer state mutex throughout this function.
+    // Empty manual-API reads are not child output and must not emit activity.
+    if (shouldEmitOutputActivity(buf.len, self.last_output_activity, now)) {
+        const scrollbar = self.renderer_state.terminal.screens.active.pages.scrollbar();
+        const queued = self.surface_mailbox.push(.{
+            .output_activity = scrollbar,
+        }, .{ .instant = {} });
+        // A full mailbox drops this coalescible heartbeat. Keep the old
+        // timestamp so the next nonempty PTY chunk retries immediately rather
+        // than suppressing all retries for another 500ms.
+        if (queued > 0) self.last_output_activity = now;
+    }
+
     // If our stream handling caused messages to be sent to the mailbox
     // thread, then we need to wake it up so that it processes them.
     if (self.terminal_stream.handler.termio_messaged) {
         self.terminal_stream.handler.termio_messaged = false;
         self.mailbox.notify();
     }
+}
+
+fn shouldEmitOutputActivity(
+    buf_len: usize,
+    last: ?std.Io.Timestamp,
+    now: std.Io.Timestamp,
+) bool {
+    if (buf_len == 0) return false;
+    const previous = last orelse return true;
+    return previous.durationTo(now).toMilliseconds() > 500;
+}
+
+test "output activity ignores empty buffers" {
+    const start: std.Io.Timestamp = .fromNanoseconds(0);
+    try std.testing.expect(!shouldEmitOutputActivity(0, null, start));
+}
+
+test "output activity throttle boundary" {
+    const start: std.Io.Timestamp = .fromNanoseconds(0);
+
+    try std.testing.expect(shouldEmitOutputActivity(1, null, start));
+    try std.testing.expect(!shouldEmitOutputActivity(
+        1,
+        start,
+        .fromNanoseconds(500 * std.time.ns_per_ms),
+    ));
+    try std.testing.expect(shouldEmitOutputActivity(
+        1,
+        start,
+        .fromNanoseconds(501 * std.time.ns_per_ms),
+    ));
 }
 
 /// Sends a DSR response for the current color scheme to the pty.

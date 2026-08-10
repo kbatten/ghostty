@@ -1190,6 +1190,22 @@ command: ?Command = null,
 ///     manually.
 @"initial-command": ?Command = null,
 
+/// A wrapper command that is prepended to the final command Ghostty would
+/// otherwise execute, after shell resolution, shell integration, and (on
+/// macOS) the `login(1)` wrapping have all been applied. The wrapper's
+/// arguments are placed before the resolved argv, so the resolved command
+/// runs as a child of the wrapper.
+///
+/// This exists so an embedder can run the shell under a supervisor such as a
+/// session-persistence multiplexer while keeping Ghostty's normal shell
+/// resolution and shell integration fully intact. Without this, an embedder
+/// would have to replace `command` with the wrapper, which loses the user's
+/// configured `command`, shell detection, and integration.
+///
+/// Specified like `command`, e.g. `direct:zmx attach my-session`. Use the
+/// `direct:` prefix to avoid a `/bin/sh -c` roundtrip for the wrapper.
+@"command-wrapper": ?Command = null,
+
 /// Controls when command finished notifications are sent. There are
 /// three options:
 ///
@@ -1340,6 +1356,17 @@ env: RepeatableStringMap = .{},
 ///
 /// Available since: 1.2.0
 input: RepeatableReadableIO = .{},
+
+/// Output to write directly to the terminal display when a surface is
+/// created, before the running command's own output. Unlike `input`, this
+/// is NOT sent to the running program (the pty); it is processed as terminal
+/// output (escape sequences are honored, the cursor advances) so it appears
+/// in the scrollback without the child process ever seeing it. This is used
+/// by embedders (e.g. to restore a previous session's scrollback on startup)
+/// and is not typically set by end users.
+///
+/// Changing this configuration at runtime will only affect new terminals.
+@"initial-output": []const u8 = "",
 
 /// If true, keep the terminal open after the command exits. Normally, the
 /// terminal window closes when the running command (such as a shell) exits.

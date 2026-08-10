@@ -463,6 +463,27 @@ pub const Surface = struct {
 
         /// Context for the new surface
         context: apprt.surface.NewSurfaceContext = .window,
+
+        /// A wrapper command (argv) prepended to the final resolved command.
+        /// See the `command-wrapper` config docs. Each element is a NUL
+        /// terminated argument; `command_wrapper_count` is the element count.
+        /// When null/empty, no wrapper is applied.
+        command_wrapper: ?[*]const [*:0]const u8 = null,
+        command_wrapper_count: usize = 0,
+
+        /// Force `shell-integration = none` for this surface only, regardless of
+        /// the global config. For surfaces that run a self-managing command
+        /// (e.g. a script runner that emits its own OSC sequences) and must not
+        /// have Ghostty's integration injected into the shell.
+        disable_shell_integration: bool = false,
+
+        /// Output to write directly to the terminal display when the surface
+        /// is created, before the running command's own output. Unlike
+        /// `initial_input`, this is NOT sent to the pty/program; it is
+        /// processed as terminal output so it lands in the scrollback without
+        /// the child process ever seeing it. Used to restore a previous
+        /// session's scrollback.
+        initial_output: ?[*:0]const u8 = null,
     };
 
     pub fn init(self: *Surface, app: *App, opts: Options) !void {
@@ -537,6 +558,25 @@ pub const Surface = struct {
             }
         }
 
+        // If we have a command wrapper from the options then we set it. This
+        // is always a direct (already-tokenized) command so paths with spaces
+        // survive without shell re-splitting.
+        if (opts.command_wrapper) |c_wrapper| {
+            if (opts.command_wrapper_count > 0) {
+                const alloc = config.arenaAlloc();
+                const argv = try alloc.alloc([:0]const u8, opts.command_wrapper_count);
+                for (c_wrapper[0..opts.command_wrapper_count], 0..) |arg, i| {
+                    argv[i] = try alloc.dupeZ(u8, std.mem.sliceTo(arg, 0));
+                }
+                config.@"command-wrapper" = .{ .direct = argv };
+            }
+        }
+
+        // Opt this surface out of shell integration regardless of global config.
+        if (opts.disable_shell_integration) {
+            config.@"shell-integration" = .none;
+        }
+
         // Apply any environment variables that were requested.
         if (opts.env_var_count > 0) {
             const alloc = config.arenaAlloc();
@@ -569,6 +609,16 @@ pub const Surface = struct {
                 alloc,
                 .{ .raw = try buf.toOwnedSliceSentinel(0) },
             );
+        }
+
+        // If we have initial output then set it. Unlike initial_input, this is
+        // written to the terminal display (not the pty) at startup, so it
+        // appears in the scrollback without the child process seeing it.
+        if (opts.initial_output) |c_output| {
+            const output = std.mem.sliceTo(c_output, 0);
+            if (output.len > 0) {
+                config.@"initial-output" = try config.arenaAlloc().dupe(u8, output);
+            }
         }
 
         // Wait after command
